@@ -215,7 +215,7 @@ async fn msa_device_ticket(
     .map_err(|e| format!("MSA device exchange failed: {e:?}"))?;
 
     match Token::from(issued) {
-        Token::Compact(ticket) => Ok(ticket),
+        Token::Compact(ticket) => Ok(xodus::licensing::store_ticket::device_ticket(ticket)),
         Token::Legacy(_) => Err("device exchange returned a legacy token".into()),
     }
 }

@@ -50,6 +50,7 @@ pub async fn get_license(
     let Token::Compact(ms_device_token) = ms_device_token else {
         return Err("Unsupported token".to_string());
     };
+    let ms_device_token = crate::licensing::store_ticket::device_ticket(ms_device_token);
 
     let user_token: Token = match user_token {
         ExchangeUserTokenOutcome::Fault(_) => {

@@ -18,9 +18,33 @@ pub fn user_ticket(ticket: String) -> String {
     }
 }
 
+/// The device ticket for a Store request's Authorization header.
+///
+/// Since 2026-12 live.com answers the device exchange with a delegationcompact
+/// ticket, stored as `d=` like the user's. Licensing and Collections refuse
+/// `d=` in Authorization (InvalidDeviceToken) and accept the bare value, which
+/// is what Windows sends (xodus-gaming/xodus#256). A `t=` ticket is unchanged.
+pub fn device_ticket(ticket: String) -> String {
+    match ticket.strip_prefix("d=") {
+        Some(value) if !value.is_empty() => value.to_owned(),
+        _ => ticket,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delegation_device_ticket_is_sent_bare() {
+        assert_eq!(
+            device_ticket("d=synthetic+/payload==".into()),
+            "synthetic+/payload=="
+        );
+        for ticket in ["t=synthetic&p=", "", "d=", "synthetic"] {
+            assert_eq!(device_ticket(ticket.into()), ticket);
+        }
+    }
 
     #[test]
     fn delegation_ticket_becomes_a_store_compact_ticket() {
