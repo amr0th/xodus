@@ -29,9 +29,10 @@ use tokio::{sync::Semaphore, task::JoinSet};
 const WINDOW: usize = 8 * 1024 * 1024;
 const REQUEST_PAGES: usize = 512;
 const INDEX_LIMIT: usize = 262144;
-const MAX_PARALLEL: usize = 8;
+/// Concurrent range requests: the default, and the most `--parallel` takes.
+pub(crate) const MAX_PARALLEL: usize = 16;
 /// Pieces planned ahead of the oldest unwritten one, per request slot. With
-/// 2 MiB requests and eight slots this holds at most 64 MiB in memory.
+/// 2 MiB requests and sixteen slots this holds at most 128 MiB in memory.
 const LOOKAHEAD_PER_REQUEST: usize = 4;
 /// Staged output is synced this often while a file is written. A checkpoint
 /// is never trusted: resume re-verifies every saved page, so syncing more

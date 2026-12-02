@@ -168,7 +168,7 @@ enum SubCommand {
         #[arg(
             short,
             long,
-            help = "Concurrent download ranges (default: 8, maximum: 8)"
+            help = "Concurrent download ranges (default: 16, maximum: 16)"
         )]
         parallel: Option<usize>,
         #[arg(short, long)]

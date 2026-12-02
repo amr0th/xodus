@@ -792,7 +792,7 @@ async fn fetch_files_with_old(
         out,
         url,
         key,
-        parallel.unwrap_or(8),
+        parallel.unwrap_or(crate::download_plan::MAX_PARALLEL),
         |delta| {
             let _ = tx.try_send(ProgressEvent::Advanced { delta });
         },
