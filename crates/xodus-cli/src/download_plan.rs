@@ -5,24 +5,40 @@ use crate::{
     download_session::{Session, diagnostic},
     download_state,
 };
-use futures_util::{StreamExt, stream};
+use futures_util::{
+    FutureExt, StreamExt,
+    future::{LocalBoxFuture, ready},
+    stream::FuturesOrdered,
+};
 use msixvc::{
     layout::PAGE_SIZE,
     xvd::{SegmentFile, XvdFile},
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    cell::Cell,
+    collections::{BTreeSet, HashMap, VecDeque},
     fs::{self, File, OpenOptions},
     io,
     ops::Range,
     os::unix::fs::{FileExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
+use tokio::{sync::Semaphore, task::JoinSet};
 
 const WINDOW: usize = 8 * 1024 * 1024;
 const REQUEST_PAGES: usize = 512;
 const INDEX_LIMIT: usize = 262144;
+const MAX_PARALLEL: usize = 8;
+/// Pieces planned ahead of the oldest unwritten one, per request slot. With
+/// 2 MiB requests and eight slots this holds at most 64 MiB in memory.
+const LOOKAHEAD_PER_REQUEST: usize = 4;
+/// Staged output is synced this often while a file is written. A checkpoint
+/// is never trusted: resume re-verifies every saved page, so syncing more
+/// often would only leave the network idle.
+const SYNC_BYTES: u64 = 256 * 1024 * 1024;
+/// Finished files being synced and renamed in the background at once.
+const MAX_COMMITS: usize = 32;
 pub struct Entry {
     pub name: String,
     pub content: SegmentFile,
@@ -152,6 +168,365 @@ fn fill_local(
     valid
 }
 
+/// A file the planner has staged: its verified prefix is already on disk.
+struct Staged {
+    target: PathBuf,
+    temporary: PathBuf,
+    output: File,
+    verified: u64,
+}
+
+/// What the writer receives, strictly in plan order. `Data` and `End` belong
+/// to the file of the last `Begin`.
+enum Piece {
+    Begin(Staged),
+    Data {
+        offset: u64,
+        bytes: Vec<u8>,
+        network: u64,
+    },
+    End,
+}
+
+type Pending<'a> = LocalBoxFuture<'a, Result<Piece, String>>;
+
+/// Everything a request needs, borrowed for the length of the transfer.
+struct Shared<'a> {
+    client: &'a reqwest::Client,
+    xvd: &'a XvdFile,
+    root: &'a Path,
+    url: &'a str,
+    key: [u8; 32],
+    session: &'a Session,
+    /// Bounds the HTTP requests in flight, whichever files they belong to.
+    requests: Semaphore,
+    /// Bytes planned for files that are not yet written, so a file planned
+    /// ahead of the writer is checked against the space still to be used.
+    outstanding: Cell<u64>,
+}
+
+/// The file being planned, one window at a time.
+struct Cursor<'a> {
+    entry: &'a Entry,
+    offset: u64,
+    length: u64,
+    source: Option<File>,
+    positions: HashMap<[u8; 20], u64>,
+}
+
+/// Turns the job list into an ordered sequence of pieces. Local candidates
+/// are read and verified one window at a time, only as the lookahead allows,
+/// so memory stays bounded however large the files are.
+struct Planner<'a> {
+    shared: &'a Shared<'a>,
+    jobs: std::vec::IntoIter<&'a Entry>,
+    old: &'a HashMap<String, SegmentFile>,
+    current: Option<Cursor<'a>>,
+    queued: VecDeque<Pending<'a>>,
+}
+
+impl<'a> Planner<'a> {
+    fn next(&mut self) -> Result<Option<Pending<'a>>, String> {
+        loop {
+            if let Some(piece) = self.queued.pop_front() {
+                return Ok(Some(piece));
+            }
+            match &mut self.current {
+                Some(cursor) if cursor.offset < cursor.length => {
+                    let pieces = plan_window(self.shared, cursor);
+                    self.queued.extend(pieces);
+                }
+                Some(_) => {
+                    self.current = None;
+                    return Ok(Some(ready(Ok(Piece::End)).boxed_local()));
+                }
+                None => {
+                    let Some(entry) = self.jobs.next() else {
+                        return Ok(None);
+                    };
+                    let (staged, cursor) = stage(self.shared, entry, self.old.get(&entry.name))?;
+                    self.current = Some(cursor);
+                    return Ok(Some(ready(Ok(Piece::Begin(staged))).boxed_local()));
+                }
+            }
+        }
+    }
+}
+
+/// Open (or resume) a file's staging output and keep only its verified prefix.
+fn stage<'a>(
+    shared: &Shared<'a>,
+    entry: &'a Entry,
+    old: Option<&SegmentFile>,
+) -> Result<(Staged, Cursor<'a>), String> {
+    let content = &entry.content;
+    let xvd = shared.xvd;
+    let key = shared.key;
+    let target =
+        download_state::destination(shared.root, &entry.name).map_err(|e| e.to_string())?;
+    let (temporary, output) = download_state::partial(
+        shared.root,
+        &entry.name,
+        &fingerprint(xvd.transfer_stamp(), content),
+    )
+    .map_err(|e| e.to_string())?;
+    let length = stored_size(content).map_err(|e| e.to_string())?;
+    let saved = output
+        .metadata()
+        .map_err(|e| e.to_string())?
+        .len()
+        .min(length);
+    let offset = tokio::task::block_in_place(|| {
+        verified_prefix(&output, saved, |index, page| {
+            xvd.accepts_installed_page(content, index, key, page)
+        })
+    })
+    .map_err(|e| e.to_string())?;
+    output.set_len(offset).map_err(|e| e.to_string())?;
+    let free = fs2::available_space(shared.root).map_err(|e| e.to_string())?;
+    let needed = shared.outstanding.get() + (length - offset);
+    if free < needed {
+        diagnostic("disk-space", 0);
+        return Err(format!(
+            "Not enough free space to rebuild {}: need {needed} bytes, have {free}",
+            entry.name,
+        ));
+    }
+    shared.outstanding.set(needed);
+    let source = read_only(&target).map_err(|e| e.to_string())?;
+    let cursor = Cursor {
+        entry,
+        offset,
+        length,
+        source,
+        positions: old_positions(old),
+    };
+    let staged = Staged {
+        target,
+        temporary,
+        output,
+        verified: offset,
+    };
+    Ok((staged, cursor))
+}
+
+/// Split the next window of a file into local pieces (authentic pages already
+/// on disk) and remote pieces (at most one request each).
+fn plan_window<'a>(shared: &'a Shared<'a>, cursor: &mut Cursor<'a>) -> Vec<Pending<'a>> {
+    let offset = cursor.offset;
+    let end = offset.saturating_add(WINDOW as u64).min(cursor.length);
+    cursor.offset = end;
+    let pages = (end - offset).div_ceil(PAGE_SIZE as u64) as usize;
+    let content = &cursor.entry.content;
+    let (data, valid) = match &cursor.source {
+        Some(source) => {
+            let mut data = vec![0u8; (end - offset) as usize];
+            let valid = tokio::task::block_in_place(|| {
+                fill_local(
+                    &mut data,
+                    offset,
+                    Some(source),
+                    content,
+                    &cursor.positions,
+                    |index, page| {
+                        shared
+                            .xvd
+                            .accepts_installed_page(content, index, shared.key, page)
+                    },
+                )
+            });
+            (data, valid)
+        }
+        None => (vec![], vec![false; pages]),
+    };
+    let mut pieces = vec![];
+    // Local spans are cut like requests, so every piece holds at most one
+    // request's worth of memory.
+    let local = |from: usize, to: usize, pieces: &mut Vec<Pending<'a>>| {
+        for first in (from..to).step_by(REQUEST_PAGES) {
+            let a = first * PAGE_SIZE;
+            let b = ((first + REQUEST_PAGES).min(to) * PAGE_SIZE).min(data.len());
+            if a < b {
+                pieces.push(
+                    ready(Ok(Piece::Data {
+                        offset: offset + a as u64,
+                        bytes: data[a..b].to_vec(),
+                        network: 0,
+                    }))
+                    .boxed_local(),
+                );
+            }
+        }
+    };
+    let mut page = 0;
+    for range in gaps(&valid) {
+        local(page, range.start, &mut pieces);
+        page = range.end;
+        let start = offset + range.start as u64 * PAGE_SIZE as u64;
+        let request_end = (offset + range.end as u64 * PAGE_SIZE as u64).min(cursor.length);
+        pieces.push(fetch(shared, cursor.entry, start, request_end).boxed_local());
+    }
+    local(page, pages, &mut pieces);
+    pieces
+}
+
+/// One ranged request for `start..request_end` of a file's stored bytes.
+async fn fetch<'a>(
+    shared: &'a Shared<'a>,
+    entry: &'a Entry,
+    start: u64,
+    request_end: u64,
+) -> Result<Piece, String> {
+    let content = &entry.content;
+    let file = SegmentFile {
+        offset: content.offset + start,
+        length: (request_end - start).min(content.length - start.min(content.length)),
+        data_hashs: vec![],
+        keep_encrypted: content.keep_encrypted,
+    };
+    let _permit = shared.requests.acquire().await.map_err(|e| e.to_string())?;
+    let (xvd, url, key) = (shared.xvd, shared.url, shared.key);
+    let downloaded = shared
+        .session
+        .request(|| async {
+            let mut bytes = Vec::with_capacity((request_end - start) as usize);
+            if let Some(local) = url.strip_prefix("file://") {
+                let mut source = tokio::fs::File::open(local)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                xvd.extract_file(&mut source, &mut bytes, &file, key, |_, _| {})
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "{}: {e}; this container does not contain this file",
+                            entry.name
+                        )
+                    })?;
+            } else {
+                xvd.download_file_http(shared.client, url, &mut bytes, &file, key, |_, _| {})
+                    .await
+                    .map_err(|e| format!("{}: {e}", entry.name))?;
+            }
+            Ok(bytes)
+        })
+        .await?;
+    if downloaded.len() as u64 != request_end - start {
+        return Err("Package returned an unexpected amount of output".to_string());
+    }
+    let network = downloaded.len() as u64;
+    Ok(Piece::Data {
+        offset: start,
+        bytes: downloaded,
+        network,
+    })
+}
+
+/// Writes pieces in order and commits each finished file in the background,
+/// so the network is not left idle while a file is synced and renamed.
+struct Writer<'s, F> {
+    session: &'s Session,
+    outstanding: &'s Cell<u64>,
+    advanced: F,
+    current: Option<Staged>,
+    unsynced: u64,
+    commits: JoinSet<io::Result<()>>,
+    directories: BTreeSet<PathBuf>,
+}
+
+impl<F: FnMut(u64)> Writer<'_, F> {
+    async fn apply(&mut self, piece: Piece) -> Result<(), String> {
+        match piece {
+            Piece::Begin(staged) => {
+                self.session.advance(staged.verified, 0, staged.verified);
+                (self.advanced)(staged.verified);
+                self.current = Some(staged);
+                self.unsynced = 0;
+            }
+            Piece::Data {
+                offset,
+                bytes,
+                network,
+            } => {
+                // A piece that finished before a pause is written; requests
+                // still open are the ones a pause closes.
+                self.session.check()?;
+                let staged = self
+                    .current
+                    .as_ref()
+                    .ok_or("Transfer data without a file")?;
+                let length = bytes.len() as u64;
+                let sync = self.unsynced + length >= SYNC_BYTES;
+                tokio::task::block_in_place(|| {
+                    staged.output.write_all_at(&bytes, offset)?;
+                    if sync {
+                        staged.output.sync_data()?;
+                    }
+                    Ok(())
+                })
+                .map_err(|e: io::Error| e.to_string())?;
+                self.unsynced = if sync { 0 } else { self.unsynced + length };
+                self.outstanding
+                    .set(self.outstanding.get().saturating_sub(length));
+                self.session.advance(length, network, length - network);
+                (self.advanced)(length);
+            }
+            Piece::End => {
+                let staged = self.current.take().ok_or("Transfer end without a file")?;
+                for path in [&staged.target, &staged.temporary] {
+                    if let Some(parent) = path.parent() {
+                        self.directories.insert(parent.to_path_buf());
+                    }
+                }
+                while self.commits.len() >= MAX_COMMITS {
+                    self.settle_one().await?;
+                }
+                self.commits.spawn_blocking(move || {
+                    let Staged {
+                        target,
+                        temporary,
+                        output,
+                        ..
+                    } = staged;
+                    output.sync_all()?;
+                    drop(output);
+                    fs::rename(&temporary, &target)
+                });
+            }
+        }
+        Ok(())
+    }
+
+    async fn settle_one(&mut self) -> Result<(), String> {
+        match self.commits.join_next().await {
+            Some(result) => result
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string()),
+            None => Ok(()),
+        }
+    }
+
+    /// Every committed file is renamed and the renames are durable.
+    async fn finish(&mut self) -> Result<(), String> {
+        while !self.commits.is_empty() {
+            self.settle_one().await?;
+        }
+        let directories = std::mem::take(&mut self.directories);
+        tokio::task::block_in_place(|| {
+            for directory in directories {
+                File::open(directory)?.sync_all()?;
+            }
+            Ok(())
+        })
+        .map_err(|e: io::Error| e.to_string())
+    }
+
+    /// Wait for commits already started, whatever happens, so that no
+    /// background task touches the installation after this returns.
+    async fn drain(&mut self) {
+        while self.commits.join_next().await.is_some() {}
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn execute(
     client: &reqwest::Client,
@@ -162,7 +537,7 @@ pub async fn execute(
     url: &str,
     key: [u8; 32],
     parallel: usize,
-    mut advanced: impl FnMut(u64),
+    advanced: impl FnMut(u64),
 ) -> Result<Session, String> {
     fs::create_dir_all(root).map_err(|e| e.to_string())?;
     // Validate the entire plan before replacing the first file.
@@ -185,174 +560,75 @@ pub async fn execute(
     if !jobs.is_empty() {
         download_state::begin(root).map_err(|e| e.to_string())?;
     }
-    for entry in jobs {
-        let result = one_file(
-            client,
-            xvd,
-            &entry,
-            old.get(&entry.name),
-            root,
-            url,
-            key,
-            parallel.clamp(1, 8),
-            &session,
-            &mut advanced,
-        )
-        .await;
-        if let Err(error) = result {
-            session.finish(false);
-            diagnostic("transfer-io", 0);
-            return Err(error);
-        }
+    let parallel = parallel.clamp(1, MAX_PARALLEL);
+    let shared = Shared {
+        client,
+        xvd,
+        root,
+        url,
+        key,
+        session: &session,
+        requests: Semaphore::new(parallel),
+        outstanding: Cell::new(0),
+    };
+    // Package order: neighbouring files are neighbouring ranges on the CDN.
+    let mut ordered: Vec<&Entry> = jobs.iter().collect();
+    ordered.sort_by_key(|entry| entry.content.offset);
+    let mut planner = Planner {
+        shared: &shared,
+        jobs: ordered.into_iter(),
+        old,
+        current: None,
+        queued: VecDeque::new(),
+    };
+    let mut writer = Writer {
+        session: &session,
+        outstanding: &shared.outstanding,
+        advanced,
+        current: None,
+        unsynced: 0,
+        commits: JoinSet::new(),
+        directories: BTreeSet::new(),
+    };
+    let result = transfer(&mut planner, &mut writer, parallel * LOOKAHEAD_PER_REQUEST).await;
+    // Dropping the planner cancels the requests still in flight; no request
+    // future owns installation output.
+    drop(planner);
+    if let Err(error) = result {
+        writer.drain().await;
+        drop(writer);
+        session.finish(false);
+        diagnostic("transfer-io", 0);
+        return Err(error);
     }
+    drop(writer);
     session.finalizing();
     Ok(session)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn one_file(
-    client: &reqwest::Client,
-    xvd: &XvdFile,
-    entry: &Entry,
-    old: Option<&SegmentFile>,
-    root: &Path,
-    url: &str,
-    key: [u8; 32],
-    parallel: usize,
-    session: &Session,
-    advanced: &mut impl FnMut(u64),
+/// Keep up to `lookahead` pieces in flight (at most `parallel` of them doing
+/// HTTP), and write them in order as the oldest completes. The next request
+/// starts as soon as any finishes, across window and file boundaries.
+async fn transfer<F: FnMut(u64)>(
+    planner: &mut Planner<'_>,
+    writer: &mut Writer<'_, F>,
+    lookahead: usize,
 ) -> Result<(), String> {
-    let content = &entry.content;
-    let target = download_state::destination(root, &entry.name).map_err(|e| e.to_string())?;
-    let (temporary, output) = download_state::partial(
-        root,
-        &entry.name,
-        &fingerprint(xvd.transfer_stamp(), content),
-    )
-    .map_err(|e| e.to_string())?;
-    let length = stored_size(content).map_err(|e| e.to_string())?;
-    let saved = output
-        .metadata()
-        .map_err(|e| e.to_string())?
-        .len()
-        .min(length);
-    let mut offset = tokio::task::block_in_place(|| {
-        verified_prefix(&output, saved, |index, page| {
-            xvd.accepts_installed_page(content, index, key, page)
-        })
-    })
-    .map_err(|e| e.to_string())?;
-    output.set_len(offset).map_err(|e| e.to_string())?;
-    output.sync_data().map_err(|e| e.to_string())?;
-    let free = fs2::available_space(root).map_err(|e| e.to_string())?;
-    if free < length - offset {
-        diagnostic("disk-space", 0);
-        return Err(format!(
-            "Not enough free space to rebuild {}: need {} bytes, have {free}",
-            entry.name,
-            length - offset
-        ));
-    }
-    session.advance(offset, 0, offset);
-    advanced(offset);
-    let source = read_only(&target).map_err(|e| e.to_string())?;
-    let positions = old_positions(old);
-    // A fresh file needs one full range per worker to use the requested parallelism.
-    let window = WINDOW.max(parallel * REQUEST_PAGES * PAGE_SIZE) as u64;
-    while offset < length {
-        session.ready().await?;
-        let end = offset.saturating_add(window).min(length);
-        let mut data = vec![0u8; (end - offset) as usize];
-        let valid = tokio::task::block_in_place(|| {
-            fill_local(
-                &mut data,
-                offset,
-                source.as_ref(),
-                content,
-                &positions,
-                |index, page| xvd.accepts_installed_page(content, index, key, page),
-            )
-        });
-        let fetched = stream::iter(gaps(&valid))
-            .map(|range| {
-                let start = offset + range.start as u64 * PAGE_SIZE as u64;
-                let request_end = (offset + range.end as u64 * PAGE_SIZE as u64).min(length);
-                let file = SegmentFile {
-                    offset: content.offset + start,
-                    length: (request_end - start).min(content.length - start.min(content.length)),
-                    data_hashs: vec![],
-                    keep_encrypted: content.keep_encrypted,
-                };
-                async move {
-                    let downloaded = session
-                        .request(|| async {
-                            let mut bytes = vec![];
-                            if let Some(local) = url.strip_prefix("file://") {
-                                let mut source = tokio::fs::File::open(local)
-                                    .await
-                                    .map_err(|e| e.to_string())?;
-                                xvd.extract_file(&mut source, &mut bytes, &file, key, |_, _| {})
-                                    .await
-                                    .map_err(|e| {
-                                        format!(
-                                            "{}: {e}; this container does not contain this file",
-                                            entry.name
-                                        )
-                                    })?;
-                            } else {
-                                xvd.download_file_http(
-                                    client,
-                                    url,
-                                    &mut bytes,
-                                    &file,
-                                    key,
-                                    |_, _| {},
-                                )
-                                .await
-                                .map_err(|e| format!("{}: {e}", entry.name))?;
-                            }
-                            Ok(bytes)
-                        })
-                        .await?;
-                    if downloaded.len() as u64 != request_end - start {
-                        return Err("Package returned an unexpected amount of output".to_string());
-                    }
-                    Ok((range.start * PAGE_SIZE, downloaded))
-                }
-            })
-            .buffer_unordered(parallel)
-            .collect::<Vec<Result<(usize, Vec<u8>), String>>>()
-            .await;
-        // Settle all HTTP buffers before exposing an error. No background task
-        // retains an installation writer after this function releases it.
-        let mut network = 0u64;
-        for result in fetched {
-            let (start, bytes) = result?;
-            network += bytes.len() as u64;
-            data[start..start + bytes.len()].copy_from_slice(&bytes);
+    let mut inflight = FuturesOrdered::new();
+    let mut planned = true;
+    loop {
+        while planned && inflight.len() < lookahead {
+            match planner.next()? {
+                Some(piece) => inflight.push_back(piece),
+                None => planned = false,
+            }
         }
-        session.ready().await?;
-        tokio::task::block_in_place(|| {
-            output.write_all_at(&data, offset)?;
-            output.sync_data()
-        })
-        .map_err(|e: io::Error| e.to_string())?;
-        let durable = data.len() as u64;
-        session.advance(durable, network, durable - network);
-        advanced(durable);
-        offset = end;
+        let Some(piece) = inflight.next().await else {
+            break;
+        };
+        writer.apply(piece?).await?;
     }
-    output.sync_all().map_err(|e| e.to_string())?;
-    drop(output);
-    drop(source);
-    fs::rename(&temporary, &target).map_err(|e| e.to_string())?;
-    File::open(target.parent().unwrap())
-        .and_then(|f| f.sync_all())
-        .map_err(|e| e.to_string())?;
-    File::open(temporary.parent().unwrap())
-        .and_then(|f| f.sync_all())
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    writer.finish().await
 }
 
 #[cfg(test)]

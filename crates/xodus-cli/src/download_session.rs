@@ -139,6 +139,13 @@ impl Session {
             wake.await;
         }
     }
+    /// Err once stopped; unlike [`Session::ready`], never waits out a pause.
+    pub fn check(&self) -> Result<(), String> {
+        if self.0.stopped.load(Ordering::SeqCst) {
+            return Err("Download stopped; verified staging data was retained".into());
+        }
+        Ok(())
+    }
     /// Cancelling only the in-memory HTTP buffer closes the connection on
     /// pause. The durable staging file is never owned by a cancelled future.
     pub async fn request<T, F, M>(&self, mut start: M) -> Result<T, String>
