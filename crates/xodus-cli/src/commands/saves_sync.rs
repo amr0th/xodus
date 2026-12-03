@@ -753,7 +753,7 @@ pub async fn push(
     if !request.dry_run {
         save_state(&state_file, &state)?;
     }
-    let report = result?;
+    let (report, backup) = result?;
     unlocked?;
     if request.json {
         println!(
@@ -761,6 +761,7 @@ pub async fn push(
             serde_json::json!({
                 "layout": layout.name(),
                 "dryRun": request.dry_run,
+                "backup": backup,
                 "containers": report,
             })
         );
@@ -774,7 +775,7 @@ async fn sync(
     root: &Path,
     locals: Vec<Local>,
     state: &mut State,
-) -> Result<Vec<serde_json::Value>, String> {
+) -> Result<(Vec<serde_json::Value>, Option<PathBuf>), String> {
     let listing = storage.list().await?;
     if listing.entries.is_empty() && !(listing.never_saved && state.containers.is_empty()) {
         return Err(if listing.never_saved {
@@ -888,7 +889,7 @@ async fn sync(
         }
     }
     if request.dry_run {
-        return Ok(report);
+        return Ok((report, None));
     }
 
     let to_upload: Vec<usize> = (0..rows.len())
@@ -898,13 +899,14 @@ async fn sync(
         if !request.json {
             println!("nothing to upload");
         }
-        return Ok(report);
+        return Ok((report, None));
     }
 
     let replaced: Vec<Container> = to_upload
         .iter()
         .filter_map(|i| rows[*i].cloud.clone())
         .collect();
+    let mut backup = None;
     if !replaced.is_empty() {
         let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("wgs");
         let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
@@ -918,6 +920,7 @@ async fn sync(
                 dir.display()
             );
         }
+        backup = Some(dir);
     }
 
     let mut uploaded = Vec::new();
@@ -957,7 +960,7 @@ async fn sync(
             }
         }
     }
-    Ok(report)
+    Ok((report, backup))
 }
 
 #[cfg(test)]
