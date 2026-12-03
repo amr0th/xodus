@@ -1,11 +1,11 @@
 //! Cloud saves: read a title's Xbox connected storage and lay it out the way
 //! the runtime reads saves, so a fresh install picks up where Windows left off.
 //!
-//! Read-only towards the service. Every request here is a GET: listing the
-//! containers, reading a container's atom map and reading an atom. Nothing is
-//! uploaded, locked or deleted, so a pull can never damage what is in the
-//! cloud. Uploading is a separate problem (locks, atom commits) and is not
-//! attempted.
+//! A restore is read-only towards the service. Every request it makes is a
+//! GET: listing the containers, reading a container's atom map and reading an
+//! atom, so a pull can never damage what is in the cloud. Uploading lives in
+//! `saves_sync`, which records what it last saw beside the save folder; a
+//! restore records the same, so the next upload knows where it starts from.
 //!
 //! Endpoints (see docs/xbox/titlestorage.md):
 //!
@@ -38,15 +38,15 @@ use super::collections::{auth_header, xsts_for};
 const RELYING_PARTY: &str = "http://xboxlive.com";
 const STORAGE: &str = "https://titlestorage.xboxlive.com/connectedstorage";
 const TITLEHUB: &str = "https://titlehub.xboxlive.com";
-const SAVED_GAME: &str = ",savedgame";
+pub(super) const SAVED_GAME: &str = ",savedgame";
 
 /// What the runtime writes for a new index and manifest. Anything else it
 /// refuses to read (xgameruntime, xgamesave.c).
-const INDEX_VERSION: u32 = 14;
-const MANIFEST_VERSION: u32 = 4;
-const BLOB_NAME_CHARS: usize = 64;
+pub(super) const INDEX_VERSION: u32 = 14;
+pub(super) const MANIFEST_VERSION: u32 = 4;
+pub(super) const BLOB_NAME_CHARS: usize = 64;
 const DEFAULT_QUOTA: u64 = 256 << 20;
-const TICKS_1601_TO_1970: u64 = 116_444_736_000_000_000;
+pub(super) const TICKS_1601_TO_1970: u64 = 116_444_736_000_000_000;
 
 /// Which save API the folder is laid out for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +67,7 @@ impl Layout {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Files => "files",
             Self::Containers => "containers",
@@ -167,7 +167,7 @@ pub fn folder_xuid(value: &str) -> Result<String, String> {
 
 /// A path component from the service, or an error. Names come from the cloud
 /// and become paths here, so nothing may climb out of the folder.
-fn component(name: &str) -> Result<&str, String> {
+pub(super) fn component(name: &str) -> Result<&str, String> {
     if name.is_empty()
         || name == "."
         || name == ".."
@@ -188,7 +188,7 @@ fn container_dir(files: &Path, name: &str) -> Result<PathBuf, String> {
 }
 
 /// RFC 3339 to a FILETIME; now, when absent or unreadable.
-fn filetime(value: Option<&str>) -> u64 {
+pub(super) fn filetime(value: Option<&str>) -> u64 {
     let parsed = value.and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok());
     let utc = parsed.map_or_else(chrono::Utc::now, |t| t.with_timezone(&chrono::Utc));
     let ticks =
@@ -197,7 +197,7 @@ fn filetime(value: Option<&str>) -> u64 {
 }
 
 /// A GUID as the runtime names files: 32 uppercase hex digits.
-fn guid_name(guid: &Uuid) -> String {
+pub(super) fn guid_name(guid: &Uuid) -> String {
     guid.simple().to_string().to_ascii_uppercase()
 }
 
@@ -293,7 +293,7 @@ pub fn write_folder(
 }
 
 /// Folders in `root` the runtime would consider for this SCID: `<16 hex>_<suffix>`.
-fn matching_folders(root: &Path, suffix: &str) -> Result<Vec<PathBuf>, String> {
+pub(super) fn matching_folders(root: &Path, suffix: &str) -> Result<Vec<PathBuf>, String> {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -356,16 +356,26 @@ pub fn with_pfn(to: &Path, pfn: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(text.replace("{PFN}", pfn)))
 }
 
-/// An authorised reader of one user's storage for one SCID.
-struct Storage<'a> {
-    client: &'a reqwest::Client,
-    auth: String,
-    pfn: String,
-    base: String,
+/// An authorised reader of one user's storage for one SCID. Writing is in
+/// `saves_sync`.
+pub(super) struct Storage<'a> {
+    pub(super) client: &'a reqwest::Client,
+    pub(super) auth: String,
+    pub(super) pfn: String,
+    pub(super) base: String,
+}
+
+/// What the service listed. `never_saved` is its 404 (code 2005): nothing was
+/// ever stored for the SCID. An empty listing without it is not the same
+/// thing: the service has been seen to list no containers for minutes at a
+/// time while they were there.
+pub(super) struct Listing {
+    pub(super) entries: Vec<Entry>,
+    pub(super) never_saved: bool,
 }
 
 impl Storage<'_> {
-    async fn get(&self, url: &str) -> Result<(reqwest::StatusCode, Vec<u8>), String> {
+    pub(super) async fn get(&self, url: &str) -> Result<(reqwest::StatusCode, Vec<u8>), String> {
         let response = self
             .client
             .get(url)
@@ -401,12 +411,16 @@ impl Storage<'_> {
         Ok(Some(json))
     }
 
-    async fn list(&self) -> Result<Vec<Entry>, String> {
+    pub(super) async fn list(&self) -> Result<Listing, String> {
         let mut entries = Vec::new();
         let mut url = self.base.clone();
         loop {
             let Some(page) = self.get_json(&url).await? else {
-                return Ok(entries);
+                let never_saved = entries.is_empty();
+                return Ok(Listing {
+                    entries,
+                    never_saved,
+                });
             };
             let (mut found, next) = parse_listing(&page);
             entries.append(&mut found);
@@ -414,12 +428,17 @@ impl Storage<'_> {
                 Some(token) => {
                     url = format!("{}?continuationToken={}", self.base, urlencode(&token));
                 }
-                None => return Ok(entries),
+                None => {
+                    return Ok(Listing {
+                        entries,
+                        never_saved: false,
+                    });
+                }
             }
         }
     }
 
-    async fn download(&self, entry: &Entry) -> Result<Container, String> {
+    pub(super) async fn download(&self, entry: &Entry) -> Result<Container, String> {
         let map = self
             .get_json(&format!("{}/{}{}", self.base, entry.name, SAVED_GAME))
             .await?
@@ -446,7 +465,7 @@ impl Storage<'_> {
     }
 }
 
-fn urlencode(value: &str) -> String {
+pub(super) fn urlencode(value: &str) -> String {
     value
         .bytes()
         .map(|b| match b {
@@ -498,31 +517,33 @@ pub struct Request {
     pub scid: Option<String>,
     /// The `wgs` directory to restore into; None only lists.
     pub to: Option<PathBuf>,
+    /// The `wgs` directory to upload from; see `saves_sync`.
+    pub from: Option<PathBuf>,
+    /// Upload a container that changed both here and in the cloud.
+    pub prefer_local: bool,
+    /// Only these containers; all when empty.
+    pub only: Vec<String>,
     pub local_xuid: String,
     pub layout: Option<Layout>,
     pub dry_run: bool,
     pub json: bool,
 }
 
-pub async fn run(
-    client: &reqwest::Client,
-    tokens: &xodus::tokens::TokenManager,
-    request: Request,
-) -> ExitCode {
-    match pull(client, tokens, request).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("{message}");
-            ExitCode::FAILURE
-        }
-    }
+/// The title's storage for the signed-in user, and where its saves live here.
+pub(super) struct Target<'a> {
+    pub(super) storage: Storage<'a>,
+    /// Identifies the account in the sync state without storing its XUID.
+    pub(super) account: String,
+    pub(super) pfn: String,
+    pub(super) suffix: String,
+    pub(super) local_xuid: String,
 }
 
-async fn pull(
-    client: &reqwest::Client,
+pub(super) async fn target<'a>(
+    client: &'a reqwest::Client,
     tokens: &xodus::tokens::TokenManager,
-    request: Request,
-) -> Result<(), String> {
+    request: &Request,
+) -> Result<Target<'a>, String> {
     let xsts = xsts_for(client, tokens, RELYING_PARTY).await?;
     let xuid = xsts
         .xuid()
@@ -539,20 +560,59 @@ async fn pull(
     };
     let suffix = scid_suffix(&scid)?;
     let local_xuid = folder_xuid(&request.local_xuid)?;
+    Ok(Target {
+        storage: Storage {
+            client,
+            auth,
+            pfn: pfn.clone(),
+            base: format!(
+                "{STORAGE}/users/xuid({xuid})/scids/{}",
+                scid.to_ascii_lowercase()
+            ),
+        },
+        account: super::saves_sync::account_id(&xuid),
+        pfn,
+        suffix,
+        local_xuid,
+    })
+}
+
+pub async fn run(
+    client: &reqwest::Client,
+    tokens: &xodus::tokens::TokenManager,
+    request: Request,
+) -> ExitCode {
+    let result = if request.from.is_some() {
+        super::saves_sync::push(client, tokens, request).await
+    } else {
+        pull(client, tokens, request).await
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn pull(
+    client: &reqwest::Client,
+    tokens: &xodus::tokens::TokenManager,
+    request: Request,
+) -> Result<(), String> {
+    let Target {
+        storage,
+        account,
+        pfn,
+        suffix,
+        local_xuid,
+    } = target(client, tokens, &request).await?;
     let to = match &request.to {
         Some(to) => Some(with_pfn(to, &pfn)?),
         None => None,
     };
-    let storage = Storage {
-        client,
-        auth,
-        pfn: pfn.clone(),
-        base: format!(
-            "{STORAGE}/users/xuid({xuid})/scids/{}",
-            scid.to_ascii_lowercase()
-        ),
-    };
-    let entries = storage.list().await?;
+    let entries = storage.list().await?.entries;
     let layout = request.layout.unwrap_or_else(|| guess_layout(&entries));
     let bytes: u64 = entries.iter().map(|e| e.size).sum();
     let latest = entries
@@ -605,6 +665,9 @@ async fn pull(
             write_folder(&staged, layout, &format!("{pfn}!Game"), &containers)?;
             let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
             let backup = install(root, &staged, &folder_name, &suffix, &stamp)?;
+            // What is on disk now is what the cloud holds: the starting point
+            // of the next upload.
+            super::saves_sync::record_restore(root, &folder_name, &account, &containers)?;
             report["restored"] = true.into();
             report["backup"] = backup
                 .as_ref()

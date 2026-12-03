@@ -102,7 +102,7 @@ enum SubCommand {
         title_client_id: Option<String>,
     },
     #[command(
-        about = "List a title's Xbox cloud saves, or restore them into a save folder (read-only towards the cloud)"
+        about = "List a title's Xbox cloud saves, restore them into a save folder, or upload a save folder"
     )]
     Saves {
         #[arg(help = "The installed game directory holding MicrosoftGame.config")]
@@ -121,6 +121,27 @@ enum SubCommand {
         to: Option<std::path::PathBuf>,
         #[arg(
             long,
+            value_name = "WGS_DIR",
+            conflicts_with = "to",
+            help = "Upload from this SystemAppData/wgs directory ({PFN} is replaced): containers changed only here since the last sync; nothing in the cloud is deleted, and what is replaced is first saved to <WGS_DIR>-backups"
+        )]
+        from: Option<std::path::PathBuf>,
+        #[arg(
+            long,
+            requires = "from",
+            default_value_t = false,
+            help = "Also upload containers that changed both here and in the cloud, or vanished from it"
+        )]
+        prefer_local: bool,
+        #[arg(
+            long = "container",
+            value_name = "NAME",
+            requires = "from",
+            help = "Upload only this container (repeatable)"
+        )]
+        only: Vec<String>,
+        #[arg(
+            long,
             default_value = "0",
             help = "The XUID the runtime names the save folder after (XGR_XUID; 0 when unset)"
         )]
@@ -131,7 +152,11 @@ enum SubCommand {
             help = "auto, files (XGameSaveFiles) or containers (XGameSave)"
         )]
         layout: String,
-        #[arg(long, default_value_t = false, help = "List only, write nothing")]
+        #[arg(
+            long,
+            default_value_t = false,
+            help = "List only, write nothing; with --from, show what would be uploaded"
+        )]
         dry_run: bool,
         #[arg(long, default_value_t = false, help = "Emit JSON")]
         json: bool,
@@ -523,6 +548,9 @@ async fn main() -> ExitCode {
             pfn,
             scid,
             to,
+            from,
+            prefer_local,
+            only,
             local_xuid,
             layout,
             dry_run,
@@ -542,6 +570,9 @@ async fn main() -> ExitCode {
                         pfn,
                         scid,
                         to,
+                        from,
+                        prefer_local,
+                        only,
                         local_xuid,
                         layout,
                         dry_run,
