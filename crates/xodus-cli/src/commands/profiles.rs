@@ -4,8 +4,10 @@ use xodus::profiles::{self, Profile};
 use xodus::tokens::{TokenManager, store::TokenStoreError};
 
 /// What a launcher can rely on this client for, read from `account-profiles
-/// --json`. `presence-v1` is the `presence run` and `presence get` protocol.
-pub const CAPABILITIES: &[&str] = &["store-player-accounts", "presence-v1"];
+/// --json`. `presence-v1` is the `presence run` and `presence get` protocol;
+/// `cloud-saves-v1` is `saves` with `--to` (taking `{PFN}`), `--local-xuid`
+/// and `--json`.
+pub const CAPABILITIES: &[&str] = &["store-player-accounts", "presence-v1", "cloud-saves-v1"];
 
 pub fn manager(root: &Path, id: Option<&str>) -> Result<TokenManager, TokenStoreError> {
     match profiles::select(root, id)? {

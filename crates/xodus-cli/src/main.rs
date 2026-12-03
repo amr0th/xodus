@@ -101,6 +101,41 @@ enum SubCommand {
         )]
         title_client_id: Option<String>,
     },
+    #[command(
+        about = "List a title's Xbox cloud saves, or restore them into a save folder (read-only towards the cloud)"
+    )]
+    Saves {
+        #[arg(help = "The installed game directory holding MicrosoftGame.config")]
+        game_dir: Option<std::path::PathBuf>,
+        #[arg(long, help = "Decimal TitleId, instead of reading the game directory")]
+        title_id: Option<i64>,
+        #[arg(long, help = "Package family name, instead of asking Xbox")]
+        pfn: Option<String>,
+        #[arg(long, help = "Service configuration id, instead of asking Xbox")]
+        scid: Option<String>,
+        #[arg(
+            long,
+            value_name = "WGS_DIR",
+            help = "Restore into this SystemAppData/wgs directory ({PFN} is replaced); earlier save folders for the title are moved to <WGS_DIR>-backups"
+        )]
+        to: Option<std::path::PathBuf>,
+        #[arg(
+            long,
+            default_value = "0",
+            help = "The XUID the runtime names the save folder after (XGR_XUID; 0 when unset)"
+        )]
+        local_xuid: String,
+        #[arg(
+            long,
+            default_value = "auto",
+            help = "auto, files (XGameSaveFiles) or containers (XGameSave)"
+        )]
+        layout: String,
+        #[arg(long, default_value_t = false, help = "List only, write nothing")]
+        dry_run: bool,
+        #[arg(long, default_value_t = false, help = "Emit JSON")]
+        json: bool,
+    },
     #[command(about = "Show the player as playing a game, or read the status friends see")]
     Presence {
         #[command(subcommand)]
@@ -477,6 +512,44 @@ async fn main() -> ExitCode {
             match identity {
                 Ok(identity) => commands::xblcheck::run(&client, &tokens, identity).await,
                 Err(message) => {
+                    eprintln!("{message}");
+                    std::process::ExitCode::FAILURE
+                }
+            }
+        }
+        SubCommand::Saves {
+            game_dir,
+            title_id,
+            pfn,
+            scid,
+            to,
+            local_xuid,
+            layout,
+            dry_run,
+            json,
+        } => {
+            let title_id = match (title_id, game_dir) {
+                (Some(id), _) => Ok(id),
+                (None, Some(dir)) => {
+                    commands::xblcheck::identity_from_game_dir(&dir).map(|i| i.title_id)
+                }
+                (None, None) => Err("give the installed game directory, or --title-id".to_string()),
+            };
+            match (title_id, commands::saves::Layout::parse(&layout)) {
+                (Ok(title_id), Ok(layout)) => {
+                    let request = commands::saves::Request {
+                        title_id,
+                        pfn,
+                        scid,
+                        to,
+                        local_xuid,
+                        layout,
+                        dry_run,
+                        json,
+                    };
+                    commands::saves::run(&client, &tokens, request).await
+                }
+                (Err(message), _) | (_, Err(message)) => {
                     eprintln!("{message}");
                     std::process::ExitCode::FAILURE
                 }

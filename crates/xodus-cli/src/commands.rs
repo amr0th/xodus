@@ -11,6 +11,7 @@ pub mod presence;
 pub mod profiles;
 #[cfg(unix)]
 pub mod run;
+pub mod saves;
 pub mod splicense;
 pub mod streaming;
 pub mod xblcheck;

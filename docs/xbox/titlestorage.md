@@ -59,6 +59,17 @@ GET /
 }
 ```
 
+### Reading (observed 2026-12)
+`xodus-cli saves` reads with an ordinary `http://xboxlive.com` token, no
+title claim (one is refused with 403, code 2019), and only these GETs:
+```
+GET /                                 the container list above; 404 code 2005: nothing saved
+GET /<containerName>,savedgame        { "atoms": { "<blobName>": "<atom GUID>,binary", ... } }
+GET /<atom GUID>,binary               the blob's bytes
+```
+The listed `size` of a container is the sum of its blobs. XGameSaveFiles
+containers are listed without a `displayName`.
+
 ### Containers
 Get blob names in a container:
 ```
