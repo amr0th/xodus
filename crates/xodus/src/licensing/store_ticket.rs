@@ -1,10 +1,14 @@
-//! Normalize MSA beneficiary tickets only at Microsoft Store request boundaries.
+//! Normalize MSA tickets only at Microsoft Store request boundaries.
 //!
 //! STS delegationcompact tickets are stored as `d=` for Xbox authentication.
-//! Store Collections rejects that beneficiary form with InvalidMsaTicketFormat;
-//! its compact form is `t=<opaque payload>&p=`. Preserve encoding and padding,
-//! and keep stored credentials and device-ticket headers unchanged.
+//! Store services reject that form. As a beneficiary, Collections answers
+//! InvalidMsaTicketFormat, and takes the compact form `t=<opaque payload>&p=`.
+//! As the device ticket in `Authorization`, Collections answers 401
+//! InvalidDeviceToken and licensing answers 401; there the bare payload is
+//! sent (see `device_ticket`). Preserve encoding and padding, and keep stored
+//! credentials unchanged.
 
+/// A user ticket for a Store beneficiary (`identityValue`).
 pub fn user_ticket(ticket: String) -> String {
     match ticket.strip_prefix("d=") {
         Some(value) if !value.is_empty() => {
